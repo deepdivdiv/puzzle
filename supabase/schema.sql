@@ -1,0 +1,262 @@
+-- =====================================================================
+-- 같이 맞추는 퍼즐 — Supabase DB 설정
+-- Supabase 대시보드 → SQL Editor 에 전부 붙여넣고 Run 하세요.
+-- 여러 번 실행해도 괜찮아요.
+-- =====================================================================
+
+-- ---------- 테이블 ----------
+create table if not exists public.rooms (
+  id           uuid primary key default gen_random_uuid(),
+  code         text not null unique,
+  owner        uuid not null,
+  image_path   text not null,
+  img_w        int  not null,
+  img_h        int  not null,
+  cols         int  not null,
+  rows         int  not null,
+  seed         int  not null,
+  created_at   timestamptz not null default now(),
+  started_at   timestamptz not null default now(),
+  completed_at timestamptz
+);
+
+create table if not exists public.members (
+  room_id   uuid not null references public.rooms(id) on delete cascade,
+  user_id   uuid not null,
+  nickname  text not null,
+  score     int  not null default 0,
+  joined_at timestamptz not null default now(),
+  primary key (room_id, user_id)
+);
+
+-- 조각 위치는 "정답 자리에서 얼마나 떨어져 있는지(ox, oy)"로 저장해요.
+-- 같은 그룹(서로 붙은 조각들)은 ox, oy 가 같고, 정답 자리에 고정되면 0, 0 이에요.
+create table if not exists public.pieces (
+  room_id  uuid not null references public.rooms(id) on delete cascade,
+  idx      int  not null,
+  group_id int  not null,
+  ox       real not null,
+  oy       real not null,
+  locked   boolean not null default false,
+  held_by  uuid,
+  held_at  timestamptz,
+  primary key (room_id, idx)
+);
+create index if not exists pieces_room_group on public.pieces(room_id, group_id);
+
+alter table public.rooms   enable row level security;
+alter table public.members enable row level security;
+alter table public.pieces  enable row level security;
+
+-- 브라우저에서는 "읽기"만 직접 가능. 쓰기는 전부 아래 함수(RPC)로만 해요.
+revoke all on public.rooms, public.members, public.pieces from anon, authenticated;
+grant select on public.rooms, public.members, public.pieces to authenticated;
+
+-- ---------- 접근 규칙: 그 방 참여자만 볼 수 있음 ----------
+create or replace function public.is_member(p_room uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from members where room_id = p_room and user_id = auth.uid());
+$$;
+
+drop policy if exists "members can read room" on public.rooms;
+create policy "members can read room" on public.rooms
+  for select to authenticated using (public.is_member(id));
+
+drop policy if exists "members can read members" on public.members;
+create policy "members can read members" on public.members
+  for select to authenticated using (public.is_member(room_id));
+
+drop policy if exists "members can read pieces" on public.pieces;
+create policy "members can read pieces" on public.pieces
+  for select to authenticated using (public.is_member(room_id));
+
+-- ---------- 방 만들기 ----------
+create or replace function public.create_room(
+  p_nickname text, p_image_path text, p_img_w int, p_img_h int,
+  p_cols int, p_rows int, p_seed int, p_offsets jsonb)
+returns text language plpgsql security definer set search_path = public as $$
+declare
+  v_uid   uuid := auth.uid();
+  v_alpha text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_code  text;
+  v_room  uuid;
+  i int;
+begin
+  if v_uid is null then raise exception 'NOT_SIGNED_IN'; end if;
+  if p_cols < 2 or p_rows < 2 or p_cols * p_rows > 400 then raise exception 'BAD_SIZE'; end if;
+  if jsonb_array_length(p_offsets) <> p_cols * p_rows then raise exception 'BAD_OFFSETS'; end if;
+  if split_part(p_image_path, '/', 1) <> v_uid::text then raise exception 'BAD_IMAGE_PATH'; end if;
+
+  loop
+    v_code := '';
+    for i in 1..6 loop
+      v_code := v_code || substr(v_alpha, 1 + floor(random() * length(v_alpha))::int, 1);
+    end loop;
+    exit when not exists (select 1 from rooms where code = v_code);
+  end loop;
+
+  insert into rooms (code, owner, image_path, img_w, img_h, cols, rows, seed)
+  values (v_code, v_uid, p_image_path, p_img_w, p_img_h, p_cols, p_rows, p_seed)
+  returning id into v_room;
+
+  insert into members (room_id, user_id, nickname)
+  values (v_room, v_uid, left(coalesce(nullif(trim(p_nickname), ''), '방장'), 20));
+
+  insert into pieces (room_id, idx, group_id, ox, oy)
+  select v_room, (o.n - 1)::int, (o.n - 1)::int, (o.v->>0)::real, (o.v->>1)::real
+  from jsonb_array_elements(p_offsets) with ordinality as o(v, n);
+
+  return v_code;
+end $$;
+
+-- ---------- 초대코드로 참여 ----------
+create or replace function public.join_room(p_code text, p_nickname text)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare v_room uuid;
+begin
+  if auth.uid() is null then raise exception 'NOT_SIGNED_IN'; end if;
+  select id into v_room from rooms where code = upper(trim(p_code));
+  if v_room is null then raise exception 'ROOM_NOT_FOUND'; end if;
+  insert into members (room_id, user_id, nickname)
+  values (v_room, auth.uid(), left(coalesce(nullif(trim(p_nickname), ''), '손님'), 20))
+  on conflict (room_id, user_id) do update set nickname = excluded.nickname;
+  return v_room;
+end $$;
+
+-- ---------- 조각 잡기 (다른 사람이 잡고 있으면 false) ----------
+create or replace function public.grab_group(p_room uuid, p_gid int)
+returns boolean language plpgsql security definer set search_path = public as $$
+declare v_uid uuid := auth.uid();
+begin
+  if not public.is_member(p_room) then raise exception 'NOT_MEMBER'; end if;
+  perform 1 from pieces where room_id = p_room and group_id = p_gid order by idx for update;
+  if not found then return false; end if;
+  if exists (
+    select 1 from pieces where room_id = p_room and group_id = p_gid
+      and (locked or (held_by is not null and held_by <> v_uid and held_at > now() - interval '15 seconds'))
+  ) then return false; end if;
+  update pieces set held_by = v_uid, held_at = now()
+   where room_id = p_room and group_id = p_gid;
+  return true;
+end $$;
+
+-- ---------- 조각 놓기 (+ 붙이기 / 정답 자리 고정 / 완성 판정) ----------
+create or replace function public.drop_group(
+  p_room uuid, p_gid int, p_ox real, p_oy real, p_merge int[] default '{}')
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  v_uid  uuid := auth.uid();
+  v_pw   real; v_ph real; v_tol real;
+  v_lock boolean;
+  v_ok   int[];
+  v_done boolean := false;
+  v_rows jsonb;
+begin
+  if not public.is_member(p_room) then raise exception 'NOT_MEMBER'; end if;
+  select img_w::real / cols, img_h::real / rows into v_pw, v_ph from rooms where id = p_room;
+  v_tol := least(v_pw, v_ph) * 0.3;
+
+  perform 1 from pieces
+   where room_id = p_room and (group_id = p_gid or group_id = any(p_merge))
+   order by idx for update;
+
+  if exists (
+    select 1 from pieces where room_id = p_room and group_id = p_gid
+      and (locked or (held_by is not null and held_by <> v_uid and held_at > now() - interval '15 seconds'))
+  ) then
+    select jsonb_agg(jsonb_build_object('idx', idx, 'group_id', group_id, 'ox', ox, 'oy', oy,
+                                        'locked', locked, 'held_by', held_by))
+      into v_rows from pieces where room_id = p_room and group_id = p_gid;
+    return jsonb_build_object('ok', false, 'rows', coalesce(v_rows, '[]'::jsonb));
+  end if;
+
+  -- 정답 자리 근처면 고정
+  v_lock := abs(p_ox) < v_tol and abs(p_oy) < v_tol;
+  if v_lock then p_ox := 0; p_oy := 0; end if;
+
+  -- 붙일 수 있는 그룹: 위치가 맞고, 다른 사람이 잡고 있지 않은 그룹
+  select coalesce(array_agg(distinct group_id), '{}') into v_ok
+    from pieces
+   where room_id = p_room and group_id = any(p_merge) and group_id <> p_gid
+     and abs(ox - p_ox) < v_tol and abs(oy - p_oy) < v_tol
+     and (held_by is null or held_by = v_uid or held_at < now() - interval '15 seconds');
+
+  update pieces
+     set group_id = p_gid, ox = p_ox, oy = p_oy, locked = v_lock, held_by = null, held_at = null
+   where room_id = p_room and (group_id = p_gid or group_id = any(v_ok));
+
+  if cardinality(v_ok) > 0 or v_lock then
+    update members set score = score + 1 where room_id = p_room and user_id = v_uid;
+  end if;
+
+  if not exists (select 1 from pieces where room_id = p_room and group_id <> p_gid) then
+    update rooms set completed_at = coalesce(completed_at, now()) where id = p_room;
+    v_done := true;
+  end if;
+
+  select jsonb_agg(jsonb_build_object('idx', idx, 'group_id', group_id, 'ox', ox, 'oy', oy,
+                                      'locked', locked, 'held_by', held_by))
+    into v_rows from pieces where room_id = p_room and group_id = p_gid;
+
+  return jsonb_build_object('ok', true, 'done', v_done,
+                            'snapped', cardinality(v_ok) > 0 or v_lock,
+                            'rows', coalesce(v_rows, '[]'::jsonb));
+end $$;
+
+-- ---------- 방장 전용: 다시 섞기 ----------
+create or replace function public.reset_room(p_room uuid, p_offsets jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from rooms where id = p_room and owner = auth.uid()) then
+    raise exception 'NOT_OWNER';
+  end if;
+  update pieces p
+     set group_id = p.idx, ox = (o.v->>0)::real, oy = (o.v->>1)::real,
+         locked = false, held_by = null, held_at = null
+    from jsonb_array_elements(p_offsets) with ordinality as o(v, n)
+   where p.room_id = p_room and p.idx = o.n - 1;
+  update members set score = 0 where room_id = p_room;
+  update rooms set started_at = now(), completed_at = null where id = p_room;
+end $$;
+
+-- ---------- 방장 전용: 방 삭제 (이미지 경로를 돌려줘서 브라우저가 파일도 지움) ----------
+create or replace function public.delete_room(p_room uuid)
+returns text language plpgsql security definer set search_path = public as $$
+declare v_path text;
+begin
+  delete from rooms where id = p_room and owner = auth.uid() returning image_path into v_path;
+  if v_path is null then raise exception 'NOT_OWNER'; end if;
+  return v_path;
+end $$;
+
+-- 함수는 로그인한 사람(익명 포함)만 실행 가능
+revoke execute on all functions in schema public from public, anon;
+grant  execute on all functions in schema public to authenticated;
+
+-- ---------- 실시간: 조각·참여자 변경을 브라우저로 전달 ----------
+do $$ begin
+  alter publication supabase_realtime add table public.pieces;
+exception when duplicate_object then null; end $$;
+do $$ begin
+  alter publication supabase_realtime add table public.members;
+exception when duplicate_object then null; end $$;
+
+-- ---------- 이미지 저장소 ----------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('puzzle-images', 'puzzle-images', true, 5242880, array['image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do nothing;
+
+drop policy if exists "puzzle: upload to own folder" on storage.objects;
+create policy "puzzle: upload to own folder" on storage.objects
+  for insert to authenticated
+  with check (bucket_id = 'puzzle-images' and (storage.foldername(name))[1] = (select auth.uid()::text));
+
+drop policy if exists "puzzle: read own files" on storage.objects;
+create policy "puzzle: read own files" on storage.objects
+  for select to authenticated
+  using (bucket_id = 'puzzle-images' and owner_id = (select auth.uid()::text));
+
+drop policy if exists "puzzle: delete own files" on storage.objects;
+create policy "puzzle: delete own files" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'puzzle-images' and owner_id = (select auth.uid()::text));

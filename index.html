@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>같이 맞추는 퍼즐</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧩</text></svg>">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<section id="home" hidden>
+  <header class="hero">
+    <h1>🧩 같이 맞추는 퍼즐</h1>
+    <p>사진을 올려 방을 만들고, 초대 링크를 보내서 친구들과 함께 맞춰요.</p>
+  </header>
+  <div class="cards">
+    <form id="create-form" class="card">
+      <h2>방 만들기</h2>
+      <label>닉네임<input id="c-nick" maxlength="20" required placeholder="예: 퍼즐왕"></label>
+      <label class="drop">
+        <input id="c-file" type="file" accept="image/*" required>
+        <img id="c-preview" alt="" hidden>
+        <span id="c-drop-text">📷 퍼즐로 만들 사진 선택</span>
+      </label>
+      <label>조각 수
+        <select id="c-count">
+          <option value="24">24조각 (쉬움)</option>
+          <option value="48" selected>48조각</option>
+          <option value="96">96조각</option>
+          <option value="150">150조각</option>
+          <option value="240">240조각 (어려움)</option>
+        </select>
+      </label>
+      <button type="submit" id="c-btn" class="primary">방 만들기</button>
+      <div class="status" id="c-status"></div>
+    </form>
+
+    <form id="join-form" class="card">
+      <h2>초대코드로 참여</h2>
+      <label>초대코드 또는 링크<input id="j-code" required placeholder="예: ABC234" autocomplete="off"></label>
+      <label>닉네임<input id="j-nick" maxlength="20" required placeholder="예: 조각사냥꾼"></label>
+      <button type="submit" class="primary">참여하기</button>
+    </form>
+  </div>
+</section>
+
+<section id="room" hidden>
+  <canvas id="board"></canvas>
+
+  <div class="topbar">
+    <button id="r-exit" class="chip" title="나가기">← 나가기</button>
+    <div class="chip">초대코드 <b id="r-code"></b></div>
+    <button id="r-copy" class="chip">🔗 초대 링크</button>
+    <div class="chip progress"><div class="bar"><i id="r-bar"></i></div><span id="r-pct">0%</span></div>
+  </div>
+
+  <div class="people" id="r-people"></div>
+
+  <div class="tools">
+    <button id="r-ghost" class="chip">밑그림</button>
+    <button id="r-fit" class="chip">전체 보기</button>
+    <button id="r-shuffle" class="chip" hidden>다시 섞기</button>
+    <button id="r-delete" class="chip danger" hidden>방 삭제</button>
+  </div>
+
+  <div id="r-loading" class="overlay">
+    <div class="spinner"></div>
+    <p id="r-loading-text">불러오는 중…</p>
+  </div>
+
+  <div id="r-done" class="overlay" hidden>
+    <div class="panel">
+      <h2>🎉 완성!</h2>
+      <p id="r-done-time"></p>
+      <ol id="r-done-rank"></ol>
+      <button id="r-done-close" class="primary">닫기</button>
+    </div>
+  </div>
+</section>
+
+<div id="nick-modal" class="overlay" hidden>
+  <form class="panel" id="nick-form">
+    <h2>닉네임을 정해주세요</h2>
+    <input id="n-nick" maxlength="20" required placeholder="예: 조각사냥꾼">
+    <div class="row">
+      <button type="button" id="n-cancel">취소</button>
+      <button type="submit" class="primary">입장</button>
+    </div>
+  </form>
+</div>
+
+<div id="toast"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
