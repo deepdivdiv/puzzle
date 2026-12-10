@@ -546,14 +546,8 @@ function computeDrop(d) {
       }
     }
   }
-  const merge = new Set();
-  for (const p of d.group) {
-    for (const [dc, dr] of DIRS) {
-      const n = S.grid(p.c + dc, p.r + dr);
-      if (n && n.gid !== d.gid && Math.abs(n.ox - ox) < 1 && Math.abs(n.oy - oy) < 1) merge.add(n.gid);
-    }
-  }
-  return { ox, oy, merge: [...merge] };
+  // 어느 그룹과 합칠지는 서버가 정해요.
+  return { ox, oy };
 }
 
 async function endDrag() {
@@ -569,7 +563,7 @@ async function endDrag() {
   const ok = await d.grab;
   if (!ok || !S.alive) return;
   const { data, error } = await sb.rpc('drop_group', {
-    p_room: S.room.id, p_gid: d.gid, p_ox: res.ox, p_oy: res.oy, p_merge: res.merge,
+    p_room: S.room.id, p_gid: d.gid, p_ox: res.ox, p_oy: res.oy,
   });
   if (!S.alive) return;
   if (error) { toast(errText(error)); resync(); return; }

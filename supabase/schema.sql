@@ -141,24 +141,24 @@ begin
 end $$;
 
 -- ---------- 조각 놓기 (+ 붙이기 / 정답 자리 고정 / 완성 판정) ----------
-create or replace function public.drop_group(
-  p_room uuid, p_gid int, p_ox real, p_oy real, p_merge int[] default '{}')
+drop function if exists public.drop_group(uuid, int, real, real, int[]);
+create or replace function public.drop_group(p_room uuid, p_gid int, p_ox real, p_oy real)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare
   v_uid  uuid := auth.uid();
-  v_pw   real; v_ph real; v_tol real;
+  v_pw   real; v_ph real; v_tol real; v_cols int;
   v_lock boolean;
-  v_ok   int[];
+  v_ok   int[] := '{}';
+  v_new  int[];
   v_done boolean := false;
   v_rows jsonb;
 begin
   if not public.is_member(p_room) then raise exception 'NOT_MEMBER'; end if;
-  select img_w::real / cols, img_h::real / rows into v_pw, v_ph from rooms where id = p_room;
+  select img_w::real / cols, img_h::real / rows, cols into v_pw, v_ph, v_cols from rooms where id = p_room;
   v_tol := least(v_pw, v_ph) * 0.3;
 
-  perform 1 from pieces
-   where room_id = p_room and (group_id = p_gid or group_id = any(p_merge))
-   order by idx for update;
+  -- 같은 방의 놓기는 한 번에 하나씩 처리
+  perform 1 from pieces where room_id = p_room order by idx for update;
 
   if exists (
     select 1 from pieces where room_id = p_room and group_id = p_gid
@@ -174,12 +174,21 @@ begin
   v_lock := abs(p_ox) < v_tol and abs(p_oy) < v_tol;
   if v_lock then p_ox := 0; p_oy := 0; end if;
 
-  -- 붙일 수 있는 그룹: 위치가 맞고, 다른 사람이 잡고 있지 않은 그룹
-  select coalesce(array_agg(distinct group_id), '{}') into v_ok
-    from pieces
-   where room_id = p_room and group_id = any(p_merge) and group_id <> p_gid
-     and abs(ox - p_ox) < v_tol and abs(oy - p_oy) < v_tol
-     and (held_by is null or held_by = v_uid or held_at < now() - interval '15 seconds');
+  -- 붙일 그룹은 서버가 직접 찾아요: 바로 옆(상하좌우)에 있고, 위치가 맞고,
+  -- 다른 사람이 잡고 있지 않은 그룹. 붙은 그룹의 이웃까지 차례로 넓혀가며 찾아요.
+  loop
+    select coalesce(array_agg(distinct q.group_id), '{}') into v_new
+      from pieces p
+      join pieces q on q.room_id = p.room_id
+       and abs(q.idx % v_cols - p.idx % v_cols) + abs(q.idx / v_cols - p.idx / v_cols) = 1
+     where p.room_id = p_room
+       and (p.group_id = p_gid or p.group_id = any(v_ok))
+       and q.group_id <> p_gid and not (q.group_id = any(v_ok))
+       and abs(q.ox - p_ox) < v_tol and abs(q.oy - p_oy) < v_tol
+       and (q.held_by is null or q.held_by = v_uid or q.held_at < now() - interval '15 seconds');
+    exit when cardinality(v_new) = 0;
+    v_ok := v_ok || v_new;
+  end loop;
 
   update pieces
      set group_id = p_gid, ox = p_ox, oy = p_oy, locked = v_lock, held_by = null, held_at = null
