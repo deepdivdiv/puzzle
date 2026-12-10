@@ -57,7 +57,17 @@
 
   <div class="people" id="r-people"></div>
 
+  <div id="chat" class="chat" hidden>
+    <div class="chat-head">💬 채팅 <button id="chat-close" class="x" title="닫기">✕</button></div>
+    <div id="chat-list" class="chat-list"></div>
+    <form id="chat-form" class="chat-form">
+      <input id="chat-input" maxlength="300" autocomplete="off" placeholder="메시지 입력…">
+      <button type="submit" class="primary">보내기</button>
+    </form>
+  </div>
+
   <div class="tools">
+    <button id="r-chat" class="chip">💬 채팅<span id="r-chat-badge" class="badge" hidden></span></button>
     <button id="r-ghost" class="chip">밑그림</button>
     <button id="r-fit" class="chip">전체 보기</button>
     <button id="r-shuffle" class="chip" hidden>다시 섞기</button>

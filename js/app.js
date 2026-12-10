@@ -28,6 +28,7 @@ function errText(err) {
   if (/anonymous/i.test(m)) return 'Supabase에서 익명 로그인(Anonymous sign-ins)을 켜야 해요.';
   if (m.includes('NOT_OWNER')) return '방장만 할 수 있어요.';
   if (m.includes('NOT_MEMBER')) return '이 방의 참여자가 아니에요.';
+  if (m.includes('TOO_FAST')) return '메시지를 너무 빨리 보내고 있어요. 잠시 후에 보내주세요.';
   if (m.includes('Failed to fetch')) return '인터넷 연결을 확인해 주세요.';
   return m;
 }
@@ -218,6 +219,10 @@ function leaveRoom() {
   G = null;
   $('#r-done').hidden = true;
   $('#r-people').innerHTML = '';
+  $('#chat').hidden = true;
+  $('#chat-list').innerHTML = '';
+  $('#chat-input').value = '';
+  $('#r-chat-badge').hidden = true;
 }
 
 function setLoading(text) {
@@ -236,6 +241,7 @@ async function enterRoom(code) {
     cam: { x: 0, y: 0, s: 1 }, minS: 0.05, maxS: 10,
     pointers: new Map(), drag: null, pan: null, pinch: null,
     ghost: false, doneShown: false, scores: new Map(), online: [],
+    msgIds: new Set(), lastMsgId: 0, unread: 0,
   });
   try {
     let nick = getNick();
@@ -254,12 +260,14 @@ async function enterRoom(code) {
     if (je) throw je;
     if (!S.alive) return;
 
-    const [r1, r2, r3] = await Promise.all([
+    const [r1, r2, r3, r4] = await Promise.all([
       sb.from('rooms').select('*').eq('id', roomId).single(),
       sb.from('pieces').select('idx,group_id,ox,oy,locked,held_by').eq('room_id', roomId).order('idx'),
       sb.from('members').select('user_id,nickname,score').eq('room_id', roomId),
+      sb.from('messages').select('id,user_id,nickname,body,created_at')
+        .eq('room_id', roomId).order('id', { ascending: false }).limit(50),
     ]);
-    for (const r of [r1, r2, r3]) if (r.error) throw r.error;
+    for (const r of [r1, r2, r3, r4]) if (r.error) throw r.error;
     if (!S.alive) return;
     const room = (S.room = r1.data);
     for (const m of r3.data) S.scores.set(m.user_id, m);
@@ -277,6 +285,7 @@ async function enterRoom(code) {
     setupCanvas(S);
     setupRealtime(S);
     setupButtons(S);
+    setupChat(S, r4.data.reverse());
     $('#r-shuffle').hidden = $('#r-delete').hidden = room.owner !== S.me;
     fitView(true);
     updateProgress();
@@ -596,10 +605,14 @@ function applyRows(rows) {
 async function resync() {
   const S = G;
   if (!S) return;
-  const { data, error } = await sb.from('pieces')
-    .select('idx,group_id,ox,oy,locked,held_by').eq('room_id', S.room.id);
+  const [{ data, error }, { data: msgs }] = await Promise.all([
+    sb.from('pieces').select('idx,group_id,ox,oy,locked,held_by').eq('room_id', S.room.id),
+    sb.from('messages').select('id,user_id,nickname,body,created_at')
+      .eq('room_id', S.room.id).gt('id', S.lastMsgId).order('id').limit(100),
+  ]);
   if (error || G !== S) return;
   applyRows(data);
+  for (const m of msgs || []) addMessage(m, true);
 }
 
 function updateProgress() {
@@ -635,8 +648,7 @@ async function showDone() {
 
 // ---------- 실시간 ----------
 function setupRealtime(S) {
-  let subscribedOnce = false;
-  const ch = (S.ch = sb.channel('room:' + S.room.id, {
+  const ch =(S.ch = sb.channel('room:' + S.room.id, {
     config: { broadcast: { self: false }, presence: { key: S.me } },
   }));
   ch.on('broadcast', { event: 'drag' }, ({ payload: m }) => {
@@ -672,17 +684,23 @@ function setupRealtime(S) {
         S.scores.set(row.user_id, row);
         renderPeople();
       })
+    .on('postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${S.room.id}` },
+      ({ new: row }) => { if (G === S) addMessage(row, true); })
     .on('presence', { event: 'sync' }, () => {
       if (G !== S) return;
       const state = ch.presenceState();
       S.online = Object.entries(state).map(([uid, metas]) => ({ uid, nick: metas[0]?.nick || '?' }));
       renderPeople();
     })
+    // DB 변경 알림은 연결 후 몇 초 뒤에 시작돼요. 시작되는 순간(재연결 포함)
+    // 그 사이에 놓친 조각 이동·채팅을 한 번 다시 받아와요.
+    .on('system', {}, (p) => {
+      if (G === S && p?.extension === 'postgres_changes' && p?.status === 'ok') resync();
+    })
     .subscribe(async (status) => {
       if (status !== 'SUBSCRIBED' || G !== S) return;
       await ch.track({ nick: S.nick });
-      if (subscribedOnce) resync(); // 재연결되면 놓친 변경을 다시 받아와요.
-      subscribedOnce = true;
     });
 
   document.addEventListener('visibilitychange', () => {
@@ -702,6 +720,67 @@ function renderPeople() {
       return `<div class="chip person"><span class="dot" style="background:${colorOf(uid)}"></span>${crown}${esc(nick)}${me} <small>${score}</small></div>`;
     })
     .join('');
+}
+
+// ---------- 채팅 ----------
+function setupChat(S, history) {
+  const sig = { signal: S.ac.signal };
+  const list = $('#chat-list');
+  list.innerHTML = '<div class="chat-empty">아직 메시지가 없어요. 먼저 인사해 보세요 👋</div>';
+  for (const m of history) addMessage(m, false);
+  setChatOpen(S, window.innerWidth > 900);
+
+  $('#r-chat').addEventListener('click', () => setChatOpen(S, $('#chat').hidden), sig);
+  $('#chat-close').addEventListener('click', () => setChatOpen(S, false), sig);
+  $('#chat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#chat-input');
+    const body = input.value.trim();
+    if (!body) return;
+    input.value = '';
+    const { error } = await sb.rpc('send_message', { p_room: S.room.id, p_body: body });
+    if (error) {
+      if (!input.value) input.value = body; // 실패하면 쓴 내용을 되돌려 놔요.
+      toast(errText(error));
+    }
+  }, sig);
+}
+
+function setChatOpen(S, open) {
+  $('#chat').hidden = !open;
+  if (open) {
+    S.unread = 0;
+    $('#r-chat-badge').hidden = true;
+    const list = $('#chat-list');
+    list.scrollTop = list.scrollHeight;
+    if (matchMedia('(pointer: fine)').matches) $('#chat-input').focus();
+  }
+}
+
+function addMessage(m, live) {
+  const S = G;
+  if (!S || S.msgIds.has(m.id)) return;
+  S.msgIds.add(m.id);
+  S.lastMsgId = Math.max(S.lastMsgId, m.id);
+  const list = $('#chat-list');
+  list.querySelector('.chat-empty')?.remove();
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const t = new Date(m.created_at);
+  const hhmm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+  const el = document.createElement('div');
+  el.className = 'msg';
+  el.innerHTML = `<b style="color:${colorOf(m.user_id)}">${esc(m.nickname)}</b>${esc(m.body)}<time>${hhmm}</time>`;
+  list.appendChild(el);
+  while (list.children.length > 200) list.firstChild.remove();
+  const mine = m.user_id === S.me;
+  if (atBottom || mine) list.scrollTop = list.scrollHeight;
+  if (live && !mine && $('#chat').hidden) {
+    S.unread++;
+    const badge = $('#r-chat-badge');
+    badge.textContent = S.unread > 99 ? '99+' : S.unread;
+    badge.hidden = false;
+    toast(`💬 ${m.nickname}: ${m.body.length > 40 ? m.body.slice(0, 40) + '…' : m.body}`);
+  }
 }
 
 // ---------- 버튼 ----------

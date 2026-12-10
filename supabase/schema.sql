@@ -238,6 +238,41 @@ begin
   return v_path;
 end $$;
 
+-- ---------- 채팅 ----------
+create table if not exists public.messages (
+  id         bigint generated always as identity primary key,
+  room_id    uuid not null references public.rooms(id) on delete cascade,
+  user_id    uuid not null,
+  nickname   text not null,
+  body       text not null check (char_length(body) between 1 and 300),
+  created_at timestamptz not null default now()
+);
+create index if not exists messages_room_id on public.messages(room_id, id desc);
+alter table public.messages enable row level security;
+revoke all on public.messages from anon, authenticated;
+grant select on public.messages to authenticated;
+
+drop policy if exists "members can read messages" on public.messages;
+create policy "members can read messages" on public.messages
+  for select to authenticated using (public.is_member(room_id));
+
+create or replace function public.send_message(p_room uuid, p_body text)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+  v_nick text;
+  v_body text := left(trim(coalesce(p_body, '')), 300);
+begin
+  if v_body = '' then return; end if;
+  select nickname into v_nick from members where room_id = p_room and user_id = auth.uid();
+  if v_nick is null then raise exception 'NOT_MEMBER'; end if;
+  -- 도배 방지: 5초에 5개까지
+  if (select count(*) from messages
+       where room_id = p_room and user_id = auth.uid() and created_at > now() - interval '5 seconds') >= 5 then
+    raise exception 'TOO_FAST';
+  end if;
+  insert into messages (room_id, user_id, nickname, body) values (p_room, auth.uid(), v_nick, v_body);
+end $$;
+
 -- 함수는 로그인한 사람(익명 포함)만 실행 가능
 revoke execute on all functions in schema public from public, anon;
 grant  execute on all functions in schema public to authenticated;
@@ -248,6 +283,9 @@ do $$ begin
 exception when duplicate_object then null; end $$;
 do $$ begin
   alter publication supabase_realtime add table public.members;
+exception when duplicate_object then null; end $$;
+do $$ begin
+  alter publication supabase_realtime add table public.messages;
 exception when duplicate_object then null; end $$;
 
 -- ---------- 이미지 저장소 ----------
