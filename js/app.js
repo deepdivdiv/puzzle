@@ -1,14 +1,17 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from './config.js';
-import { buildEdges, piecePath, renderPiece } from './jigsaw.js';
+import { buildEdges, piecePath, renderPiece, boardLinesPath } from './jigsaw.js';
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = (s) => document.querySelector(s);
 const NICK_KEY = 'puzzle.nick';
-const MAX_IMAGE_SIDE = 1600;
+const MIN_PIECES = 12;
+const MAX_PIECES = 2000;
 const HOLD_REFRESH_MS = 8000;
 const DRAG_SEND_MS = 50;
 const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const BOARD_COLOR = '#3a4257';             // 퍼즐판 색 (작업대보다 밝게)
+const BOARD_LINE = 'rgba(255,255,255,0.2)'; // 판 위 퍼즐 선 (투명도 20%)
 
 // =====================================================================
 // 공통
@@ -29,6 +32,9 @@ function errText(err) {
   if (m.includes('NOT_OWNER')) return '방장만 할 수 있어요.';
   if (m.includes('NOT_MEMBER')) return '이 방의 참여자가 아니에요.';
   if (m.includes('TOO_FAST')) return '메시지를 너무 빨리 보내고 있어요. 잠시 후에 보내주세요.';
+  if (m.includes('NO_INTERIOR')) return '테두리를 빼면 맞출 조각이 없어요. 조각 수를 늘리거나 테두리 옵션을 꺼주세요.';
+  if (m.includes('BAD_SIZE')) return `조각 수는 ${MIN_PIECES}~${MAX_PIECES}개 사이로 정해주세요.`;
+  if (/exceeded the maximum allowed size|Payload too large/i.test(m)) return '사진 용량이 너무 커요.';
   if (m.includes('Failed to fetch')) return '인터넷 연결을 확인해 주세요.';
   return m;
 }
@@ -57,6 +63,7 @@ const getNick = () => localStorage.getItem(NICK_KEY) || '';
 const setNick = (n) => localStorage.setItem(NICK_KEY, n);
 const round1 = (n) => Math.round(n * 10) / 10;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const tick = () => new Promise((r) => setTimeout(r, 0));
 
 function askNick() {
   return new Promise((resolve) => {
@@ -76,6 +83,28 @@ function askNick() {
   });
 }
 
+// 버튼 여러 개 중 하나를 고르는 창. 취소하면 null.
+function choose(title, text, buttons) {
+  return new Promise((resolve) => {
+    const modal = $('#choice-modal');
+    $('#choice-title').textContent = title;
+    $('#choice-text').textContent = text;
+    const box = $('#choice-buttons');
+    box.innerHTML = '';
+    const done = (v) => { modal.hidden = true; modal.onclick = null; resolve(v); };
+    for (const b of buttons) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.textContent = b.label;
+      if (b.cls) el.className = b.cls;
+      el.onclick = () => done(b.value);
+      box.appendChild(el);
+    }
+    modal.onclick = (e) => { if (e.target === modal) done(null); };
+    modal.hidden = false;
+  });
+}
+
 function loadImage(url) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -84,6 +113,19 @@ function loadImage(url) {
     img.onerror = () => reject(new Error('퍼즐 이미지를 불러오지 못했어요.'));
     img.src = url;
   });
+}
+
+// 조각은 2000개까지라서 1000개씩 나눠 받아요 (서버가 한 번에 1000줄까지만 줘요).
+async function fetchPieces(roomId) {
+  const all = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from('pieces')
+      .select('idx,group_id,ox,oy,locked,held_by')
+      .eq('room_id', roomId).order('idx').range(from, from + 999);
+    if (error) throw error;
+    all.push(...data);
+    if (data.length < 1000) return all;
+  }
 }
 
 // =====================================================================
@@ -100,13 +142,50 @@ window.addEventListener('hashchange', route);
 // =====================================================================
 // 홈
 // =====================================================================
+const home = { dims: null };
+
 function showHome() {
   $('#room').hidden = true;
   $('#home').hidden = false;
   $('#c-nick').value = $('#j-nick').value = getNick();
 }
 
-$('#c-file').addEventListener('change', () => {
+// 조각 수와 사진 비율로 가로·세로 칸 수를 정해요 (조각이 정사각형에 가깝게).
+function gridFor(n, w, h) {
+  let cols = Math.max(2, Math.round(Math.sqrt((n * w) / h)));
+  let rows = Math.max(2, Math.round(n / cols));
+  while (cols * rows > MAX_PIECES) {
+    if (cols / w > rows / h) cols--; else rows--;
+  }
+  return { cols, rows };
+}
+
+// 조각이 많을수록 사진을 크게 저장해요 (조각 하나가 너무 작아지지 않게).
+const maxSideFor = (n) => clamp(Math.round(Math.sqrt(n) * 64), 1600, 2800);
+
+function readCount() {
+  const n = Math.round(Number($('#c-count').value));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function updateGridInfo() {
+  const info = $('#c-grid');
+  const n = readCount();
+  if (n < MIN_PIECES || n > MAX_PIECES) {
+    info.textContent = `조각 수는 ${MIN_PIECES}~${MAX_PIECES}개 사이로 입력해 주세요.`;
+    return;
+  }
+  if (!home.dims) { info.textContent = '사진을 고르면 판 크기가 정해져요.'; return; }
+  const { w, h } = home.dims;
+  const k = Math.min(1, maxSideFor(n) / Math.max(w, h));
+  const W = Math.round(w * k), H = Math.round(h * k);
+  const { cols, rows } = gridFor(n, W, H);
+  const border = $('#c-border').checked ? (cols >= 3 && rows >= 3 ? 2 * (cols + rows) - 4 : cols * rows) : 0;
+  info.textContent = `판 ${W}×${H} · 가로 ${cols} × 세로 ${rows} = ${cols * rows}조각`
+    + (border ? ` (테두리 ${border}개 미리 맞춤)` : '');
+}
+
+$('#c-file').addEventListener('change', async () => {
   const f = $('#c-file').files[0];
   if (!f) return;
   const pv = $('#c-preview');
@@ -114,7 +193,18 @@ $('#c-file').addEventListener('change', () => {
   pv.src = URL.createObjectURL(f);
   pv.hidden = false;
   $('#c-drop-text').hidden = true;
+  try {
+    const bmp = await createImageBitmap(f);
+    home.dims = { w: bmp.width, h: bmp.height };
+    bmp.close?.();
+  } catch {
+    home.dims = null;
+    toast('이 사진은 읽을 수 없어요. 다른 사진을 골라주세요.');
+  }
+  updateGridInfo();
 });
+$('#c-count').addEventListener('input', updateGridInfo);
+$('#c-border').addEventListener('change', updateGridInfo);
 
 $('#join-form').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -130,30 +220,36 @@ $('#create-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const file = $('#c-file').files[0];
   const nick = $('#c-nick').value.trim();
-  const count = Number($('#c-count').value);
+  const count = readCount();
+  const border = $('#c-border').checked;
   if (!file || !nick) return;
+  if (count < MIN_PIECES || count > MAX_PIECES) { toast(errText('BAD_SIZE')); return; }
   setNick(nick);
   const btn = $('#c-btn');
   const status = $('#c-status');
   btn.disabled = true;
   try {
+    status.textContent = '사진 줄이는 중…';
+    const { blob, w, h } = await resizeImage(file, maxSideFor(count));
+    if (Math.min(w, h) < 200) throw new Error('사진이 너무 작아요. 더 큰 사진을 골라주세요.');
+    const { cols, rows } = gridFor(count, w, h);
+    if (border && (cols < 3 || rows < 3)) throw new Error('NO_INTERIOR');
     status.textContent = '로그인 중…';
     const user = await ensureAuth();
-    status.textContent = '사진 줄이는 중…';
-    const { blob, w, h } = await resizeImage(file, MAX_IMAGE_SIDE);
-    if (Math.min(w, h) < 200) throw new Error('사진이 너무 작아요. 더 큰 사진을 골라주세요.');
     status.textContent = '사진 올리는 중…';
     const path = `${user.id}/${crypto.randomUUID()}.jpg`;
     const up = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg', upsert: false });
     if (up.error) throw up.error;
     status.textContent = '방 만드는 중…';
-    const { cols, rows } = gridFor(count, w, h);
     const { data: code, error } = await sb.rpc('create_room', {
       p_nickname: nick, p_image_path: path, p_img_w: w, p_img_h: h,
       p_cols: cols, p_rows: rows, p_seed: Math.floor(Math.random() * 2 ** 31),
-      p_offsets: scatterOffsets(cols, rows, w, h),
+      p_offsets: scatterOffsets(cols, rows, w, h, border), p_border: border,
     });
-    if (error) throw error;
+    if (error) {
+      await sb.storage.from(BUCKET).remove([path]); // 방을 못 만들었으면 사진도 지워요.
+      throw error;
+    }
     status.textContent = '';
     location.hash = '#/r/' + code;
   } catch (err) {
@@ -174,23 +270,23 @@ async function resizeImage(file, maxSide) {
   cv.getContext('2d').drawImage(bmp, 0, 0, w, h);
   bmp.close?.();
   const blob = await new Promise((res, rej) =>
-    cv.toBlob((b) => (b ? res(b) : rej(new Error('사진 변환에 실패했어요.'))), 'image/jpeg', 0.88));
+    cv.toBlob((b) => (b ? res(b) : rej(new Error('사진 변환에 실패했어요.'))), 'image/jpeg', 0.86));
   return { blob, w, h };
 }
 
-function gridFor(n, w, h) {
-  const cols = Math.max(2, Math.round(Math.sqrt((n * w) / h)));
-  const rows = Math.max(2, Math.round(n / cols));
-  return { cols, rows };
-}
+const isBorder = (i, cols, rows) => {
+  const c = i % cols, r = Math.floor(i / cols);
+  return c === 0 || r === 0 || c === cols - 1 || r === rows - 1;
+};
 
-// 판(정답 영역) 바깥으로 조각을 흩뿌려요. 결과는 [ox, oy] 목록.
-function scatterOffsets(cols, rows, W, H) {
+// 판 바깥으로 조각을 흩뿌려요. 결과는 [ox, oy] 목록 (테두리 고정이면 테두리는 0, 0).
+function scatterOffsets(cols, rows, W, H, border) {
   const pw = W / cols, ph = H / rows;
   const pad = Math.max(pw, ph) * 0.4;
-  const L = -W * 0.6, R = W * 1.6, T = -H * 0.5, B = H * 1.5;
+  const L = -W * 0.75, R = W * 1.75, T = -H * 0.6, B = H * 1.6;
   const out = [];
   for (let i = 0; i < cols * rows; i++) {
+    if (border && isBorder(i, cols, rows)) { out.push([0, 0]); continue; }
     const c = i % cols, r = Math.floor(i / cols);
     let x, y, tries = 0;
     do {
@@ -223,6 +319,8 @@ function leaveRoom() {
   $('#chat-list').innerHTML = '';
   $('#chat-input').value = '';
   $('#r-chat-badge').hidden = true;
+  $('#ref').hidden = true;
+  $('#r-ref').classList.remove('on');
 }
 
 function setLoading(text) {
@@ -240,7 +338,7 @@ async function enterRoom(code) {
     alive: true, code, ac: new AbortController(),
     cam: { x: 0, y: 0, s: 1 }, minS: 0.05, maxS: 10,
     pointers: new Map(), drag: null, pan: null, pinch: null,
-    ghost: false, doneShown: false, scores: new Map(), online: [],
+    doneShown: false, scores: new Map(), online: [],
     msgIds: new Set(), lastMsgId: 0, unread: 0,
   });
   try {
@@ -260,31 +358,30 @@ async function enterRoom(code) {
     if (je) throw je;
     if (!S.alive) return;
 
-    const [r1, r2, r3, r4] = await Promise.all([
+    const [r1, pieces, r3, r4] = await Promise.all([
       sb.from('rooms').select('*').eq('id', roomId).single(),
-      sb.from('pieces').select('idx,group_id,ox,oy,locked,held_by').eq('room_id', roomId).order('idx'),
+      fetchPieces(roomId),
       sb.from('members').select('user_id,nickname,score').eq('room_id', roomId),
       sb.from('messages').select('id,user_id,nickname,body,created_at')
         .eq('room_id', roomId).order('id', { ascending: false }).limit(50),
     ]);
-    for (const r of [r1, r2, r3, r4]) if (r.error) throw r.error;
+    for (const r of [r1, r3, r4]) if (r.error) throw r.error;
     if (!S.alive) return;
     const room = (S.room = r1.data);
     for (const m of r3.data) S.scores.set(m.user_id, m);
 
     setLoading('사진 불러오는 중…');
     const url = sb.storage.from(BUCKET).getPublicUrl(room.image_path).data.publicUrl;
-    const img = (S.img = await loadImage(url));
+    S.img = await loadImage(url);
     if (!S.alive) return;
 
-    setLoading('조각 만드는 중…');
-    await new Promise((r) => setTimeout(r, 0));
-    buildPieces(S, r2.data);
+    await buildPieces(S, pieces);
     if (!S.alive) return;
 
     setupCanvas(S);
     setupRealtime(S);
     setupButtons(S);
+    setupRef(S);
     setupChat(S, r4.data.reverse());
     $('#r-shuffle').hidden = $('#r-delete').hidden = room.owner !== S.me;
     fitView(true);
@@ -298,7 +395,7 @@ async function enterRoom(code) {
   }
 }
 
-function buildPieces(S, rows) {
+async function buildPieces(S, rows) {
   const { room, img } = S;
   const W = room.img_w, H = room.img_h, cols = room.cols, rws = room.rows;
   S.W = W; S.H = H; S.cols = cols; S.rows = rws;
@@ -306,18 +403,36 @@ function buildPieces(S, rows) {
   S.pad = Math.ceil(Math.max(S.pw, S.ph) * 0.4);
   S.tol = Math.min(S.pw, S.ph) * 0.25;
   const E = buildEdges(cols, rws, room.seed);
-  S.pieces = rows.map((row) => {
+  S.pieces = new Array(rows.length);
+  for (let k = 0; k < rows.length; k++) {
+    const row = rows[k];
     const c = row.idx % cols, r = Math.floor(row.idx / cols);
     const path = piecePath(r, c, S.pw, S.ph, S.pad, E, cols, rws);
-    return {
+    S.pieces[row.idx] = {
       idx: row.idx, c, r, path,
       gid: row.group_id, ox: row.ox, oy: row.oy, locked: row.locked, heldBy: row.held_by,
       canvas: renderPiece(img, path, r, c, S.pw, S.ph, S.pad, W, H),
     };
-  });
+    if (k % 150 === 149) { // 조각이 많으면 화면이 멈추지 않게 나눠서 만들어요.
+      setLoading(`조각 만드는 중… ${k + 1} / ${rows.length}`);
+      await tick();
+      if (!S.alive) return;
+    }
+  }
   S.grid = (c, r) => (c < 0 || r < 0 || c >= cols || r >= rws ? null : S.pieces[r * cols + c]);
   S.z = S.pieces.map((p) => p.idx).sort((a, b) => S.pieces[b].locked - S.pieces[a].locked);
   S.hitCtx = document.createElement('canvas').getContext('2d');
+
+  // 판 위의 퍼즐 선은 한 번만 그려 두고 계속 재사용해요.
+  const k = Math.min(1, 4096 / Math.max(W, H));
+  const lc = document.createElement('canvas');
+  lc.width = Math.ceil(W * k); lc.height = Math.ceil(H * k);
+  const g = lc.getContext('2d');
+  g.scale(k, k);
+  g.strokeStyle = BOARD_LINE;
+  g.lineWidth = Math.max(1 / k, Math.min(S.pw, S.ph) * 0.025);
+  g.stroke(boardLinesPath(cols, rws, S.pw, S.ph, E));
+  S.linesCv = lc;
 }
 
 // ---------- 화면 그리기 ----------
@@ -335,22 +450,22 @@ function draw() {
   const k = cam.s * dpr;
   ctx.setTransform(k, 0, 0, k, -cam.x * k, -cam.y * k);
 
-  // 정답 판
-  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  // 퍼즐판 + 퍼즐 선 + 테두리
+  ctx.fillStyle = BOARD_COLOR;
   ctx.fillRect(0, 0, S.W, S.H);
-  if (S.ghost) {
-    ctx.globalAlpha = 0.22;
-    ctx.drawImage(S.img, 0, 0, S.W, S.H);
-    ctx.globalAlpha = 1;
-  }
-  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.drawImage(S.linesCv, 0, 0, S.W, S.H);
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
   ctx.lineWidth = 2 / cam.s;
   ctx.strokeRect(0, 0, S.W, S.H);
 
-  // 조각
+  // 조각 (화면 밖은 건너뛰기)
+  const vx0 = cam.x - S.pad * 2, vy0 = cam.y - S.pad * 2;
+  const vx1 = cam.x + cv.width / k + S.pad, vy1 = cam.y + cv.height / k + S.pad;
   for (const i of S.z) {
     const p = S.pieces[i];
-    ctx.drawImage(p.canvas, p.c * S.pw + p.ox - S.pad, p.r * S.ph + p.oy - S.pad);
+    const x = p.c * S.pw + p.ox - S.pad, y = p.r * S.ph + p.oy - S.pad;
+    if (x > vx1 || y > vy1 || x + p.canvas.width < vx0 || y + p.canvas.height < vy0) continue;
+    ctx.drawImage(p.canvas, x, y);
   }
 
   // 다른 사람이 잡고 있는 조각 테두리
@@ -391,6 +506,7 @@ function setupCanvas(S) {
       if (piece && !piece.locked) startDrag(piece, w, e.pointerId);
       else S.pan = { id: e.pointerId, sx: p.x, sy: p.y, cx: S.cam.x, cy: S.cam.y };
     } else if (S.pointers.size === 2) {
+      // 두 손가락 = 확대/축소 (모바일)
       if (S.drag) endDrag();
       S.pan = null;
       const [a, b] = [...S.pointers.values()];
@@ -434,11 +550,15 @@ function setupCanvas(S) {
   cv.addEventListener('pointerup', up, sig);
   cv.addEventListener('pointercancel', up, sig);
   cv.addEventListener('contextmenu', (e) => e.preventDefault(), sig);
+  // 마우스 휠 = 마우스 위치 기준 확대/축소
   cv.addEventListener('wheel', (e) => {
     e.preventDefault();
     const p = pos(e);
-    zoomAt(p.x, p.y, Math.exp(-e.deltaY * 0.0015));
+    const dy = e.deltaMode === 1 ? e.deltaY * 30 : e.deltaY;
+    zoomAt(p.x, p.y, Math.exp(-dy * 0.0015));
   }, { passive: false, signal: S.ac.signal });
+  // 모바일 사파리의 화면 자체 확대 막기 (퍼즐판만 확대되게)
+  document.addEventListener('gesturestart', (e) => e.preventDefault(), sig);
 }
 
 function toWorld(sx, sy) {
@@ -459,13 +579,17 @@ function fitView(first) {
   let x0 = 0, y0 = 0, x1 = S.W, y1 = S.H;
   for (const p of S.pieces) {
     const x = p.c * S.pw + p.ox, y = p.r * S.ph + p.oy;
-    x0 = Math.min(x0, x); y0 = Math.min(y0, y);
-    x1 = Math.max(x1, x + S.pw); y1 = Math.max(y1, y + S.ph);
+    if (x < x0) x0 = x; if (y < y0) y0 = y;
+    if (x + S.pw > x1) x1 = x + S.pw; if (y + S.ph > y1) y1 = y + S.ph;
   }
   x0 -= S.pad; y0 -= S.pad; x1 += S.pad; y1 += S.pad;
   const vw = S.cv.clientWidth, vh = S.cv.clientHeight;
   const s = Math.min(vw / (x1 - x0), vh / (y1 - y0)) * 0.9;
-  if (first) { S.minS = s * 0.4; S.maxS = Math.max(s * 8, 3); }
+  if (first) {
+    S.minS = s * 0.4;
+    // 가장 크게 확대하면 조각 하나가 화면에서 약 300px
+    S.maxS = Math.max(s * 4, 300 / Math.min(S.pw, S.ph));
+  }
   S.cam.s = s;
   S.cam.x = x0 - (vw / s - (x1 - x0)) / 2;
   S.cam.y = y0 - (vh / s - (y1 - y0)) / 2;
@@ -531,31 +655,27 @@ function moveDrag(w) {
   const now = performance.now();
   if (now - d.lastSend > DRAG_SEND_MS) {
     d.lastSend = now;
-    sendDrag(d.gid, nx, ny);
+    send('drag', { gid: d.gid, ox: round1(nx), oy: round1(ny), uid: S.me });
   }
   markDirty();
 }
 
-function sendDrag(gid, ox, oy) {
-  G.ch?.send({ type: 'broadcast', event: 'drag', payload: { gid, ox: round1(ox), oy: round1(oy), uid: G.me } });
+function send(event, payload) {
+  G?.ch?.send({ type: 'broadcast', event, payload });
 }
 
-// 놓았을 때: 정답 자리나 이웃 조각에 가까우면 딱 붙여요.
-function computeDrop(d) {
+// 놓았을 때: 정답 자리나 이웃 조각에 가까우면 딱 붙여요. (어느 그룹과 합칠지는 서버가 정해요)
+function snapOffset(d) {
   const S = G;
-  let ox = d.group[0].ox, oy = d.group[0].oy;
-  if (Math.abs(ox) < S.tol && Math.abs(oy) < S.tol) {
-    ox = 0; oy = 0;
-  } else {
-    outer: for (const p of d.group) {
-      for (const [dc, dr] of DIRS) {
-        const n = S.grid(p.c + dc, p.r + dr);
-        if (!n || n.gid === d.gid) continue;
-        if (Math.abs(n.ox - ox) < S.tol && Math.abs(n.oy - oy) < S.tol) { ox = n.ox; oy = n.oy; break outer; }
-      }
+  const ox = d.group[0].ox, oy = d.group[0].oy;
+  if (Math.abs(ox) < S.tol && Math.abs(oy) < S.tol) return { ox: 0, oy: 0 };
+  for (const p of d.group) {
+    for (const [dc, dr] of DIRS) {
+      const n = S.grid(p.c + dc, p.r + dr);
+      if (!n || n.gid === d.gid) continue;
+      if (Math.abs(n.ox - ox) < S.tol && Math.abs(n.oy - oy) < S.tol) return { ox: n.ox, oy: n.oy };
     }
   }
-  // 어느 그룹과 합칠지는 서버가 정해요.
   return { ox, oy };
 }
 
@@ -565,9 +685,9 @@ async function endDrag() {
   S.drag = null;
   clearInterval(d.refresh);
   if (d.cancelled) return;
-  const res = computeDrop(d);
+  const res = snapOffset(d);
   for (const q of d.group) { q.ox = res.ox; q.oy = res.oy; }
-  sendDrag(d.gid, res.ox, res.oy);
+  send('drag', { gid: d.gid, ox: round1(res.ox), oy: round1(res.oy), uid: S.me });
   markDirty();
   const ok = await d.grab;
   if (!ok || !S.alive) return;
@@ -576,10 +696,34 @@ async function endDrag() {
   });
   if (!S.alive) return;
   if (error) { toast(errText(error)); resync(); return; }
-  applyRows(data.rows);
+  const msg = { ...data, uid: S.me };
+  applyDrop(msg);
+  send('drop', msg); // 다른 사람들에게 결과 1건만 보내요.
 }
 
-// ---------- 서버에서 온 조각 정보 반영 ----------
+// 놓기 결과 반영: gid 그룹 + 합쳐진 그룹들을 같은 위치로
+function applyDrop(m) {
+  const S = G;
+  if (!S || !m) return;
+  if (S.drag && S.drag.gid === m.gid && m.uid !== S.me) return;
+  const ids = new Set([m.gid, ...(m.merged || [])]);
+  const newlyLocked = [];
+  for (const p of S.pieces) {
+    if (!ids.has(p.gid)) continue;
+    if (!p.locked && m.locked) newlyLocked.push(p.idx);
+    p.gid = m.gid; p.ox = m.ox; p.oy = m.oy; p.locked = m.locked; p.heldBy = null;
+  }
+  if (newlyLocked.length) sendToBack(newlyLocked);
+  if (m.ok && m.uid && m.score != null) {
+    const prev = S.scores.get(m.uid) || { user_id: m.uid, nickname: '' };
+    S.scores.set(m.uid, { ...prev, score: m.score });
+    renderPeople();
+  }
+  updateProgress();
+  markDirty();
+}
+
+// DB에 저장된 상태로 맞추기 (재연결·처음 연결·화면 복귀 때)
 function applyRows(rows) {
   const S = G;
   if (!S || !rows) return;
@@ -587,15 +731,10 @@ function applyRows(rows) {
   for (const row of rows) {
     const p = S.pieces[row.idx];
     if (!p) continue;
-    const draggingThis = S.drag && S.drag.gid === p.gid;
-    const wasLocked = p.locked;
-    p.gid = row.group_id;
-    p.locked = row.locked;
-    p.heldBy = row.held_by;
-    // 내가 잡고 있는 동안에는 내 화면 위치가 기준이에요.
-    if (!draggingThis && row.held_by !== S.me) { p.ox = row.ox; p.oy = row.oy; }
-    if (draggingThis && !S.drag.group.includes(p)) S.drag.group.push(p);
-    if (!wasLocked && p.locked) newlyLocked.push(p.idx);
+    if (S.drag && S.drag.gid === p.gid) continue; // 내가 잡고 있는 조각은 내 화면이 기준
+    if (!p.locked && row.locked) newlyLocked.push(p.idx);
+    p.gid = row.group_id; p.locked = row.locked; p.heldBy = row.held_by;
+    if (row.held_by !== S.me) { p.ox = row.ox; p.oy = row.oy; }
   }
   if (newlyLocked.length) sendToBack(newlyLocked);
   updateProgress();
@@ -605,14 +744,19 @@ function applyRows(rows) {
 async function resync() {
   const S = G;
   if (!S) return;
-  const [{ data, error }, { data: msgs }] = await Promise.all([
-    sb.from('pieces').select('idx,group_id,ox,oy,locked,held_by').eq('room_id', S.room.id),
-    sb.from('messages').select('id,user_id,nickname,body,created_at')
-      .eq('room_id', S.room.id).gt('id', S.lastMsgId).order('id').limit(100),
-  ]);
-  if (error || G !== S) return;
-  applyRows(data);
-  for (const m of msgs || []) addMessage(m, true);
+  try {
+    const [rows, { data: msgs }, { data: mems }] = await Promise.all([
+      fetchPieces(S.room.id),
+      sb.from('messages').select('id,user_id,nickname,body,created_at')
+        .eq('room_id', S.room.id).gt('id', S.lastMsgId).order('id').limit(100),
+      sb.from('members').select('user_id,nickname,score').eq('room_id', S.room.id),
+    ]);
+    if (G !== S) return;
+    applyRows(rows);
+    for (const m of msgs || []) addMessage(m, true);
+    for (const m of mems || []) S.scores.set(m.user_id, m);
+    renderPeople();
+  } catch { /* 다음 기회에 다시 맞춰요 */ }
 }
 
 function updateProgress() {
@@ -637,8 +781,8 @@ async function showDone() {
   if (G !== S) return;
   if (room) {
     const ms = new Date(room.completed_at || Date.now()) - new Date(room.started_at);
-    const m = Math.floor(ms / 60000), s = Math.floor((ms % 60000) / 1000);
-    $('#r-done-time').textContent = `걸린 시간 ${m}분 ${s}초 · ${S.pieces.length}조각`;
+    const h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000), s = Math.floor((ms % 60000) / 1000);
+    $('#r-done-time').textContent = `걸린 시간 ${h ? h + '시간 ' : ''}${m}분 ${s}초 · ${S.pieces.length}조각`;
   }
   $('#r-done-rank').innerHTML = (mems || [])
     .map((m) => `<li><span style="color:${colorOf(m.user_id)}">●</span> ${esc(m.nickname)} — ${m.score}번 맞춤</li>`)
@@ -646,9 +790,9 @@ async function showDone() {
   $('#r-done').hidden = false;
 }
 
-// ---------- 실시간 ----------
+// ---------- 실시간 (브로드캐스트) ----------
 function setupRealtime(S) {
-  const ch =(S.ch = sb.channel('room:' + S.room.id, {
+  const ch = (S.ch = sb.channel('room:' + S.room.id, {
     config: { broadcast: { self: false }, presence: { key: S.me } },
   }));
   ch.on('broadcast', { event: 'drag' }, ({ payload: m }) => {
@@ -662,6 +806,8 @@ function setupRealtime(S) {
       markDirty();
     }
   })
+    .on('broadcast', { event: 'drop' }, ({ payload }) => { if (G === S) applyDrop(payload); })
+    .on('broadcast', { event: 'chat' }, ({ payload }) => { if (G === S) addMessage(payload, true); })
     .on('broadcast', { event: 'reset' }, () => {
       if (G !== S) return;
       S.doneShown = false;
@@ -674,33 +820,17 @@ function setupRealtime(S) {
       toast('방장이 방을 삭제했어요', 4000);
       location.hash = '';
     })
-    .on('postgres_changes',
-      { event: 'UPDATE', schema: 'public', table: 'pieces', filter: `room_id=eq.${S.room.id}` },
-      ({ new: row }) => { if (G === S) applyRows([row]); })
-    .on('postgres_changes',
-      { event: '*', schema: 'public', table: 'members', filter: `room_id=eq.${S.room.id}` },
-      ({ new: row }) => {
-        if (G !== S || !row || !row.user_id) return;
-        S.scores.set(row.user_id, row);
-        renderPeople();
-      })
-    .on('postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${S.room.id}` },
-      ({ new: row }) => { if (G === S) addMessage(row, true); })
     .on('presence', { event: 'sync' }, () => {
       if (G !== S) return;
       const state = ch.presenceState();
       S.online = Object.entries(state).map(([uid, metas]) => ({ uid, nick: metas[0]?.nick || '?' }));
       renderPeople();
     })
-    // DB 변경 알림은 연결 후 몇 초 뒤에 시작돼요. 시작되는 순간(재연결 포함)
-    // 그 사이에 놓친 조각 이동·채팅을 한 번 다시 받아와요.
-    .on('system', {}, (p) => {
-      if (G === S && p?.extension === 'postgres_changes' && p?.status === 'ok') resync();
-    })
     .subscribe(async (status) => {
       if (status !== 'SUBSCRIBED' || G !== S) return;
       await ch.track({ nick: S.nick });
+      // 처음 불러온 뒤 ~ 연결 사이, 또는 끊겼던 동안 놓친 변경을 다시 받아와요.
+      resync();
     });
 
   document.addEventListener('visibilitychange', () => {
@@ -738,16 +868,23 @@ function setupChat(S, history) {
     const body = input.value.trim();
     if (!body) return;
     input.value = '';
-    const { error } = await sb.rpc('send_message', { p_room: S.room.id, p_body: body });
+    const { data, error } = await sb.rpc('send_message', { p_room: S.room.id, p_body: body });
+    if (G !== S) return;
     if (error) {
       if (!input.value) input.value = body; // 실패하면 쓴 내용을 되돌려 놔요.
       toast(errText(error));
+      return;
+    }
+    if (data) {
+      addMessage(data, false);
+      send('chat', data);
     }
   }, sig);
 }
 
 function setChatOpen(S, open) {
   $('#chat').hidden = !open;
+  $('#r-chat').classList.toggle('on', open);
   if (open) {
     S.unread = 0;
     $('#r-chat-badge').hidden = true;
@@ -759,7 +896,7 @@ function setChatOpen(S, open) {
 
 function addMessage(m, live) {
   const S = G;
-  if (!S || S.msgIds.has(m.id)) return;
+  if (!S || !m || S.msgIds.has(m.id)) return;
   S.msgIds.add(m.id);
   S.lastMsgId = Math.max(S.lastMsgId, m.id);
   const list = $('#chat-list');
@@ -783,18 +920,93 @@ function addMessage(m, live) {
   }
 }
 
+// ---------- 원본 그림 창 ----------
+function setupRef(S) {
+  const sig = { signal: S.ac.signal };
+  const box = $('#ref');
+  const btn = $('#r-ref');
+  $('#ref-img').src = S.img.src;
+  // 사진 비율에 맞춰 처음 높이를 정해요.
+  const w = matchMedia('(max-width: 600px)').matches ? 160 : 240;
+  box.style.height = Math.round(w * (S.H / S.W) + 30) + 'px';
+  const toggle = (open) => { box.hidden = !open; btn.classList.toggle('on', open); };
+  btn.addEventListener('click', () => toggle(box.hidden), sig);
+  $('#ref-close').addEventListener('click', () => toggle(false), sig);
+
+  // 위쪽 막대를 끌어서 옮기기
+  const head = $('#ref-head');
+  let drag = null;
+  head.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    head.setPointerCapture(e.pointerId);
+    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, l: box.offsetLeft, t: box.offsetTop };
+  }, sig);
+  head.addEventListener('pointermove', (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const room = $('#room');
+    box.style.left = clamp(drag.l + e.clientX - drag.sx, 0, room.clientWidth - 60) + 'px';
+    box.style.top = clamp(drag.t + e.clientY - drag.sy, 0, room.clientHeight - 40) + 'px';
+  }, sig);
+  const end = () => { drag = null; };
+  head.addEventListener('pointerup', end, sig);
+  head.addEventListener('pointercancel', end, sig);
+}
+
 // ---------- 버튼 ----------
+async function deleteRoom(S) {
+  const { data: path, error } = await sb.rpc('delete_room', { p_room: S.room.id });
+  if (error) { toast(errText(error)); return false; }
+  send('deleted', {});
+  await sb.storage.from(BUCKET).remove([path]);
+  toast('방과 사진, 채팅 기록을 모두 삭제했어요');
+  return true;
+}
+
 function setupButtons(S) {
   const sig = { signal: S.ac.signal };
-  $('#r-exit').addEventListener('click', () => { location.hash = ''; }, sig);
-  $('#r-fit').addEventListener('click', () => fitView(), sig);
-  const ghostBtn = $('#r-ghost');
-  ghostBtn.classList.remove('on');
-  ghostBtn.addEventListener('click', () => {
-    S.ghost = !S.ghost;
-    ghostBtn.classList.toggle('on', S.ghost);
-    markDirty();
+  const isOwner = S.room.owner === S.me;
+
+  $('#r-exit').addEventListener('click', async () => {
+    if (!isOwner) { location.hash = ''; return; }
+    const v = await choose('방에서 나가기',
+      '방을 삭제하면 퍼즐, 사진, 채팅 기록이 모두 지워지고 다른 사람들도 나가게 돼요.', [
+        { label: '방 삭제하고 나가기', value: 'delete', cls: 'danger' },
+        { label: '그냥 나가기 (방은 유지)', value: 'leave', cls: 'primary' },
+        { label: '취소', value: null },
+      ]);
+    if (v === 'leave') location.hash = '';
+    if (v === 'delete' && G === S && (await deleteRoom(S))) location.hash = '';
   }, sig);
+
+  $('#r-delete').addEventListener('click', async () => {
+    const v = await choose('방 삭제', '퍼즐, 사진, 채팅 기록이 모두 지워져요. 되돌릴 수 없어요.', [
+      { label: '삭제하기', value: true, cls: 'danger' },
+      { label: '취소', value: null },
+    ]);
+    if (v && G === S && (await deleteRoom(S))) location.hash = '';
+  }, sig);
+
+  $('#r-shuffle').addEventListener('click', async () => {
+    const v = await choose('다시 섞기', '지금까지 맞춘 게 모두 초기화돼요.', [
+      { label: '다시 섞기', value: true, cls: 'primary' },
+      { label: '취소', value: null },
+    ]);
+    if (!v || G !== S) return;
+    const { error } = await sb.rpc('reset_room', {
+      p_room: S.room.id, p_offsets: scatterOffsets(S.cols, S.rows, S.W, S.H, S.room.border),
+    });
+    if (error) { toast(errText(error)); return; }
+    send('reset', {});
+    S.doneShown = false;
+    $('#r-done').hidden = true;
+    await resync();
+    fitView();
+  }, sig);
+
+  $('#r-fit').addEventListener('click', () => fitView(), sig);
+  const zoomCenter = (f) => zoomAt(S.cv.clientWidth / 2, S.cv.clientHeight / 2, f);
+  $('#z-in').addEventListener('click', () => zoomCenter(1.4), sig);
+  $('#z-out').addEventListener('click', () => zoomCenter(1 / 1.4), sig);
   $('#r-done-close').addEventListener('click', () => { $('#r-done').hidden = true; }, sig);
 
   $('#r-copy').addEventListener('click', async () => {
@@ -809,29 +1021,6 @@ function setupButtons(S) {
     } catch {
       prompt('이 링크를 복사해서 보내주세요', link);
     }
-  }, sig);
-
-  $('#r-shuffle').addEventListener('click', async () => {
-    if (!confirm('조각을 다시 섞을까요? 지금까지 맞춘 게 모두 초기화돼요.')) return;
-    const { error } = await sb.rpc('reset_room', {
-      p_room: S.room.id, p_offsets: scatterOffsets(S.cols, S.rows, S.W, S.H),
-    });
-    if (error) { toast(errText(error)); return; }
-    S.ch.send({ type: 'broadcast', event: 'reset', payload: {} });
-    S.doneShown = false;
-    $('#r-done').hidden = true;
-    await resync();
-    fitView();
-  }, sig);
-
-  $('#r-delete').addEventListener('click', async () => {
-    if (!confirm('방을 삭제할까요? 되돌릴 수 없어요.')) return;
-    const { data: path, error } = await sb.rpc('delete_room', { p_room: S.room.id });
-    if (error) { toast(errText(error)); return; }
-    await S.ch.send({ type: 'broadcast', event: 'deleted', payload: {} });
-    await sb.storage.from(BUCKET).remove([path]);
-    toast('방을 삭제했어요');
-    location.hash = '';
   }, sig);
 }
 

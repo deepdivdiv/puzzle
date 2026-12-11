@@ -23,15 +23,11 @@
         <img id="c-preview" alt="" hidden>
         <span id="c-drop-text">📷 퍼즐로 만들 사진 선택</span>
       </label>
-      <label>조각 수
-        <select id="c-count">
-          <option value="24">24조각 (쉬움)</option>
-          <option value="48" selected>48조각</option>
-          <option value="96">96조각</option>
-          <option value="150">150조각</option>
-          <option value="240">240조각 (어려움)</option>
-        </select>
+      <label>조각 수 (12 ~ 2000)
+        <input id="c-count" type="number" min="12" max="2000" step="1" value="100" required inputmode="numeric">
       </label>
+      <div class="status" id="c-grid">사진을 고르면 판 크기가 정해져요.</div>
+      <label class="check"><input id="c-border" type="checkbox" checked> 테두리 조각은 미리 맞춰 두기</label>
       <button type="submit" id="c-btn" class="primary">방 만들기</button>
       <div class="status" id="c-status"></div>
     </form>
@@ -57,6 +53,15 @@
 
   <div class="people" id="r-people"></div>
 
+  <!-- 원본 그림 작은 창 (위쪽 막대를 끌어서 옮기고, 오른쪽 아래 모서리로 크기 조절) -->
+  <div id="ref" class="ref" hidden>
+    <div class="ref-head" id="ref-head">
+      <span>🖼 원본 그림</span>
+      <button id="ref-close" class="x" title="닫기">✕</button>
+    </div>
+    <img id="ref-img" alt="원본 그림" draggable="false">
+  </div>
+
   <div id="chat" class="chat" hidden>
     <div class="chat-head">💬 채팅 <button id="chat-close" class="x" title="닫기">✕</button></div>
     <div id="chat-list" class="chat-list"></div>
@@ -66,10 +71,15 @@
     </form>
   </div>
 
+  <div class="zoom">
+    <button id="z-in" class="chip" title="확대">＋</button>
+    <button id="z-out" class="chip" title="축소">－</button>
+    <button id="r-fit" class="chip" title="전체 보기">⤢</button>
+  </div>
+
   <div class="tools">
     <button id="r-chat" class="chip">💬 채팅<span id="r-chat-badge" class="badge" hidden></span></button>
-    <button id="r-ghost" class="chip">밑그림</button>
-    <button id="r-fit" class="chip">전체 보기</button>
+    <button id="r-ref" class="chip">🖼 원본 보기</button>
     <button id="r-shuffle" class="chip" hidden>다시 섞기</button>
     <button id="r-delete" class="chip danger" hidden>방 삭제</button>
   </div>
@@ -98,6 +108,14 @@
       <button type="submit" class="primary">입장</button>
     </div>
   </form>
+</div>
+
+<div id="choice-modal" class="overlay" hidden>
+  <div class="panel">
+    <h2 id="choice-title"></h2>
+    <p id="choice-text"></p>
+    <div class="col" id="choice-buttons"></div>
+  </div>
 </div>
 
 <div id="toast"></div>

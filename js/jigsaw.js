@@ -62,6 +62,20 @@ export function piecePath(r, c, pw, ph, pad, E, cols, rows) {
   return P;
 }
 
+// 판 위에 깔리는 퍼즐 선 전체 (판 기준 좌표)
+export function boardLinesPath(cols, rows, pw, ph, E) {
+  const P = new Path2D();
+  const curve = (pts) => {
+    P.moveTo(pts[0][0], pts[0][1]);
+    for (let k = 1; k < pts.length; k += 3) {
+      P.bezierCurveTo(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1], pts[k + 2][0], pts[k + 2][1]);
+    }
+  };
+  for (let r = 0; r < rows - 1; r++) for (let c = 0; c < cols; c++) curve(hPts(E.h[r][c], c * pw, (r + 1) * ph, pw));
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols - 1; c++) curve(vPts(E.v[r][c], (c + 1) * pw, r * ph, ph));
+  return P;
+}
+
 // 조각 하나를 미리 그려 둔 캔버스
 export function renderPiece(img, path, r, c, pw, ph, pad, W, H) {
   const cv = document.createElement('canvas');
