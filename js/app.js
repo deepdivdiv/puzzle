@@ -33,6 +33,7 @@ function errText(err) {
   if (m.includes('NOT_MEMBER')) return '이 방의 참여자가 아니에요.';
   if (m.includes('TOO_FAST')) return '메시지를 너무 빨리 보내고 있어요. 잠시 후에 보내주세요.';
   if (m.includes('NO_INTERIOR')) return '테두리를 빼면 맞출 조각이 없어요. 조각 수를 늘리거나 테두리 옵션을 꺼주세요.';
+  if (m.includes('BAD_MUSIC')) return '유튜브 링크를 알아볼 수 없어요.';
   if (m.includes('BAD_SIZE')) return `조각 수는 ${MIN_PIECES}~${MAX_PIECES}개 사이로 정해주세요.`;
   if (/exceeded the maximum allowed size|Payload too large/i.test(m)) return '사진 용량이 너무 커요.';
   if (m.includes('Failed to fetch')) return '인터넷 연결을 확인해 주세요.';
@@ -103,6 +104,104 @@ function choose(title, text, buttons) {
     modal.onclick = (e) => { if (e.target === modal) done(null); };
     modal.hidden = false;
   });
+}
+
+// =====================================================================
+// 효과음 — 파일 없이 브라우저에서 직접 만들어요.
+// =====================================================================
+const SOUND_KEY = 'puzzle.sound';
+let soundOn = localStorage.getItem(SOUND_KEY) !== 'off';
+let actx = null;
+
+// 브라우저는 사용자가 화면을 누른 뒤에만 소리를 낼 수 있어서, 누를 때 준비해 둬요.
+function unlockAudio() {
+  if (!soundOn) return;
+  try {
+    actx ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+  } catch { actx = null; }
+}
+
+// "딱" 끼워지는 소리: 짧은 마찰음 + 낮게 떨어지는 톡 소리
+function playSnap(vol = 1, locked = false) {
+  if (!soundOn || !actx || actx.state !== 'running') return;
+  const t = actx.currentTime;
+  const out = actx.createGain();
+  out.gain.value = 0.55 * vol;
+  out.connect(actx.destination);
+
+  const len = Math.floor(actx.sampleRate * 0.025);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3;
+  const noise = actx.createBufferSource();
+  noise.buffer = buf;
+  const bp = actx.createBiquadFilter();
+  bp.type = 'bandpass'; bp.frequency.value = locked ? 3200 : 2400; bp.Q.value = 1.2;
+  noise.connect(bp).connect(out);
+  noise.start(t);
+
+  const o = actx.createOscillator();
+  const g = actx.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(locked ? 700 : 520, t);
+  o.frequency.exponentialRampToValueAtTime(locked ? 300 : 180, t + 0.09);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.9, t + 0.004);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.13);
+  o.connect(g).connect(out);
+  o.start(t);
+  o.stop(t + 0.14);
+}
+
+// 완성 축하음: 도-미-솔-도
+function playFanfare() {
+  if (!soundOn || !actx || actx.state !== 'running') return;
+  const t0 = actx.currentTime;
+  [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+    const t = t0 + i * 0.12;
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = 'triangle';
+    o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (i === 3 ? 0.7 : 0.25));
+    o.connect(g).connect(actx.destination);
+    o.start(t);
+    o.stop(t + 0.75);
+  });
+}
+
+// =====================================================================
+// 유튜브 링크 → 영상/플레이리스트 ID
+// =====================================================================
+function parseYouTube(raw) {
+  let u;
+  try { u = new URL(raw.trim()); } catch { return null; }
+  const host = u.hostname.replace(/^(www|m|music)\./, '');
+  let video = null;
+  let list = u.searchParams.get('list');
+  if (host === 'youtu.be') {
+    video = u.pathname.slice(1).split('/')[0];
+  } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    if (u.pathname === '/watch') video = u.searchParams.get('v');
+    else {
+      const m = u.pathname.match(/^\/(?:embed|shorts|live|v)\/([^/?#]+)/);
+      if (m && m[1] !== 'videoseries') video = m[1];
+    }
+  } else {
+    return null;
+  }
+  if (video && !/^[A-Za-z0-9_-]{11}$/.test(video)) video = null;
+  if (list && !/^[A-Za-z0-9_-]{10,64}$/.test(list)) list = null;
+  return video || list ? { video, list } : null;
+}
+
+function youtubeEmbedUrl({ video, list }) {
+  const q = new URLSearchParams({ rel: '0', playsinline: '1' });
+  if (list) q.set('list', list);
+  return `https://www.youtube-nocookie.com/embed/${video || 'videoseries'}?${q}`;
 }
 
 function loadImage(url) {
@@ -321,6 +420,11 @@ function leaveRoom() {
   $('#r-chat-badge').hidden = true;
   $('#ref').hidden = true;
   $('#r-ref').classList.remove('on');
+  $('#music').hidden = true;
+  $('#music').classList.remove('folded');
+  $('#music-player').innerHTML = '';
+  $('#music-url').value = '';
+  $('#r-music').classList.remove('on');
 }
 
 function setLoading(text) {
@@ -383,10 +487,12 @@ async function enterRoom(code) {
     setupButtons(S);
     setupRef(S);
     setupChat(S, r4.data.reverse());
+    setupMusic(S);
     $('#r-shuffle').hidden = $('#r-delete').hidden = room.owner !== S.me;
     fitView(true);
     updateProgress();
     renderPeople();
+    S.ready = true;
     setLoading('');
   } catch (err) {
     if (!S.alive) return;
@@ -497,6 +603,7 @@ function setupCanvas(S) {
   const pos = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 
   cv.addEventListener('pointerdown', (e) => {
+    unlockAudio();
     cv.setPointerCapture(e.pointerId);
     const p = pos(e);
     S.pointers.set(e.pointerId, p);
@@ -697,6 +804,7 @@ async function endDrag() {
   if (!S.alive) return;
   if (error) { toast(errText(error)); resync(); return; }
   const msg = { ...data, uid: S.me };
+  if (data.snapped) playSnap(1, data.locked);
   applyDrop(msg);
   send('drop', msg); // 다른 사람들에게 결과 1건만 보내요.
 }
@@ -768,6 +876,8 @@ function updateProgress() {
   $('#r-pct').textContent = pct + '%';
   if (groups === 1 && !S.doneShown) {
     S.doneShown = true;
+    // 방에 들어오는 순간 이미 완성된 방이면 축하음은 생략
+    if (S.ready) setTimeout(playFanfare, 150);
     showDone();
   }
 }
@@ -806,7 +916,16 @@ function setupRealtime(S) {
       markDirty();
     }
   })
-    .on('broadcast', { event: 'drop' }, ({ payload }) => { if (G === S) applyDrop(payload); })
+    .on('broadcast', { event: 'drop' }, ({ payload }) => {
+      if (G !== S) return;
+      if (payload.snapped) playSnap(0.35, payload.locked); // 다른 사람이 맞추면 작게
+      applyDrop(payload);
+    })
+    .on('broadcast', { event: 'music' }, ({ payload }) => {
+      if (G !== S) return;
+      setMusic(S, payload);
+      toast(payload.video || payload.list ? `🎵 ${payload.by}님이 음악을 바꿨어요` : '🎵 음악이 꺼졌어요');
+    })
     .on('broadcast', { event: 'chat' }, ({ payload }) => { if (G === S) addMessage(payload, true); })
     .on('broadcast', { event: 'reset' }, () => {
       if (G !== S) return;
@@ -920,6 +1039,76 @@ function addMessage(m, live) {
   }
 }
 
+// ---------- 유튜브 음악 ----------
+// 링크(영상/플레이리스트)는 방 전체가 같이 쓰고, 재생·일시정지·볼륨은 각자 해요.
+function setupMusic(S) {
+  const sig = { signal: S.ac.signal };
+  const box = $('#music');
+  S.music = { video: S.room.music_video, list: S.room.music_list, by: S.room.music_by };
+  setMusic(S, S.music);
+
+  const open = () => { box.hidden = false; box.classList.remove('folded'); renderPlayer(S); };
+  $('#r-music').addEventListener('click', () => {
+    if (box.hidden) open();
+    else box.classList.toggle('folded');
+  }, sig);
+  $('#music-fold').addEventListener('click', () => box.classList.toggle('folded'), sig);
+
+  $('#music-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const raw = $('#music-url').value.trim();
+    if (!raw) return;
+    const m = parseYouTube(raw);
+    if (!m) { toast('유튜브 영상이나 플레이리스트 링크를 넣어주세요.'); return; }
+    await changeMusic(S, m);
+  }, sig);
+  $('#music-clear').addEventListener('click', () => {
+    if (S.music.video || S.music.list) changeMusic(S, { video: null, list: null });
+  }, sig);
+}
+
+async function changeMusic(S, m) {
+  const { data, error } = await sb.rpc('set_music', { p_room: S.room.id, p_video: m.video, p_list: m.list });
+  if (G !== S) return;
+  if (error) { toast(errText(error)); return; }
+  $('#music-url').value = '';
+  setMusic(S, data);
+  send('music', data);
+  toast(data.video || data.list ? '🎵 모두에게 이 음악을 공유했어요' : '🎵 음악을 껐어요');
+}
+
+function setMusic(S, m) {
+  const prev = S.music || {};
+  S.music = { video: m.video || null, list: m.list || null, by: m.by || null };
+  const has = !!(S.music.video || S.music.list);
+  $('#r-music').classList.toggle('on', has);
+  $('#music-title').textContent = has ? `🎵 ${S.music.by || ''}님이 고른 음악` : '🎵 음악';
+  if (prev.video !== S.music.video || prev.list !== S.music.list || !$('#music-player').firstChild) renderPlayer(S);
+}
+
+// 창을 처음 열 때만 유튜브를 불러와요 (안 쓰는 사람은 데이터를 안 써요).
+function renderPlayer(S) {
+  const box = $('#music');
+  const player = $('#music-player');
+  if (box.hidden) { player.innerHTML = ''; return; }
+  const has = S.music.video || S.music.list;
+  if (!has) {
+    player.innerHTML = '<div class="music-empty">아래에 유튜브 영상이나 플레이리스트 링크를 넣으면<br>방 사람들 모두에게 공유돼요.</div>';
+    return;
+  }
+  const src = youtubeEmbedUrl(S.music);
+  const cur = player.querySelector('iframe');
+  if (cur && cur.dataset.src === src) return; // 같은 음악이면 재생을 끊지 않아요.
+  const f = document.createElement('iframe');
+  f.src = src;
+  f.dataset.src = src;
+  f.title = '유튜브 음악';
+  f.allow = 'autoplay; encrypted-media; picture-in-picture';
+  f.referrerPolicy = 'strict-origin-when-cross-origin';
+  f.allowFullscreen = true;
+  player.replaceChildren(f);
+}
+
 // ---------- 원본 그림 창 ----------
 function setupRef(S) {
   const sig = { signal: S.ac.signal };
@@ -1004,6 +1193,15 @@ function setupButtons(S) {
   }, sig);
 
   $('#r-fit').addEventListener('click', () => fitView(), sig);
+  const soundBtn = $('#r-sound');
+  const paintSound = () => { soundBtn.textContent = soundOn ? '🔊' : '🔇'; };
+  paintSound();
+  soundBtn.addEventListener('click', () => {
+    soundOn = !soundOn;
+    localStorage.setItem(SOUND_KEY, soundOn ? 'on' : 'off');
+    paintSound();
+    if (soundOn) { unlockAudio(); setTimeout(() => playSnap(0.8), 30); }
+  }, sig);
   const zoomCenter = (f) => zoomAt(S.cv.clientWidth / 2, S.cv.clientHeight / 2, f);
   $('#z-in').addEventListener('click', () => zoomCenter(1.4), sig);
   $('#z-out').addEventListener('click', () => zoomCenter(1 / 1.4), sig);

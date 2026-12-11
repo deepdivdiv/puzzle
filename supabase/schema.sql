@@ -25,6 +25,10 @@ create table if not exists public.rooms (
 );
 alter table public.rooms add column if not exists border boolean not null default false;
 alter table public.rooms add column if not exists last_active_at timestamptz not null default now();
+-- 방에서 함께 듣는 유튜브 (영상 ID / 플레이리스트 ID / 바꾼 사람 닉네임)
+alter table public.rooms add column if not exists music_video text;
+alter table public.rooms add column if not exists music_list  text;
+alter table public.rooms add column if not exists music_by    text;
 
 create table if not exists public.members (
   room_id   uuid not null references public.rooms(id) on delete cascade,
@@ -301,6 +305,25 @@ begin
   update rooms set last_active_at = now() where id = p_room;
   return jsonb_build_object('id', m.id, 'user_id', m.user_id, 'nickname', m.nickname,
                             'body', m.body, 'created_at', m.created_at);
+end $$;
+
+-- ---------- 방 음악 (유튜브) ----------
+-- 링크 전체가 아니라 영상/플레이리스트 ID만 검사해서 저장해요. 둘 다 null 이면 음악 끄기.
+create or replace function public.set_music(p_room uuid, p_video text, p_list text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_nick text;
+begin
+  select nickname into v_nick from members where room_id = p_room and user_id = auth.uid();
+  if v_nick is null then raise exception 'NOT_MEMBER'; end if;
+  if p_video is not null and p_video !~ '^[A-Za-z0-9_-]{11}$' then raise exception 'BAD_MUSIC'; end if;
+  if p_list  is not null and p_list  !~ '^[A-Za-z0-9_-]{10,64}$' then raise exception 'BAD_MUSIC'; end if;
+  update rooms
+     set music_video = p_video, music_list = p_list,
+         music_by = case when p_video is null and p_list is null then null else v_nick end,
+         last_active_at = now()
+   where id = p_room;
+  return jsonb_build_object('video', p_video, 'list', p_list,
+                            'by', case when p_video is null and p_list is null then null else v_nick end);
 end $$;
 
 -- =====================================================================

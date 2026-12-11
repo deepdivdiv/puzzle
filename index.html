@@ -49,6 +49,21 @@
     <div class="chip">초대코드 <b id="r-code"></b></div>
     <button id="r-copy" class="chip">🔗 초대 링크</button>
     <div class="chip progress"><div class="bar"><i id="r-bar"></i></div><span id="r-pct">0%</span></div>
+    <button id="r-music" class="chip">🎵 음악</button>
+  </div>
+
+  <!-- 유튜브 음악 (방 전체 공유, 재생은 각자) -->
+  <div id="music" class="music" hidden>
+    <div class="music-head">
+      <span id="music-title">🎵 음악</span>
+      <button id="music-fold" class="x" title="접기 / 펴기 (접어도 음악은 계속 재생)">▁</button>
+    </div>
+    <div id="music-player" class="music-player"></div>
+    <form id="music-form" class="music-form">
+      <input id="music-url" autocomplete="off" placeholder="유튜브 영상 또는 플레이리스트 링크">
+      <button type="submit" class="primary">적용</button>
+      <button type="button" id="music-clear" title="음악 끄기">끄기</button>
+    </form>
   </div>
 
   <div class="people" id="r-people"></div>
@@ -75,6 +90,7 @@
     <button id="z-in" class="chip" title="확대">＋</button>
     <button id="z-out" class="chip" title="축소">－</button>
     <button id="r-fit" class="chip" title="전체 보기">⤢</button>
+    <button id="r-sound" class="chip" title="효과음 켜기/끄기">🔊</button>
   </div>
 
   <div class="tools">

@@ -93,6 +93,27 @@ button.chip.on { border-color: var(--accent); color: #fff; }
 .ref img { flex: 1; min-height: 0; width: 100%; object-fit: contain; display: block; background: #000; }
 .x { background: none; border: none; padding: 2px 8px; color: var(--sub); }
 
+/* 유튜브 음악 */
+.music {
+  position: absolute; top: 62px; left: 50%; transform: translateX(-50%); width: 340px; z-index: 7;
+  background: rgba(20, 22, 28, .95); border: 1px solid var(--line); border-radius: 12px;
+  overflow: hidden; box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
+}
+.music-head {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 4px 6px 4px 12px; font-size: 13px; border-bottom: 1px solid var(--line);
+}
+.music-head #music-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.music-player { aspect-ratio: 16 / 9; background: #000; }
+.music-player iframe { width: 100%; height: 100%; border: 0; display: block; }
+.music-player .music-empty { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--sub); font-size: 13px; padding: 0 20px; text-align: center; }
+/* 접었을 때: 화면에서만 숨기고 재생은 계속 */
+.music.folded .music-player { height: 1px; aspect-ratio: auto; opacity: 0; pointer-events: none; }
+.music.folded .music-form { display: none; }
+.music-form { display: flex; gap: 6px; padding: 8px; }
+.music-form input { padding: 7px 10px; font-size: 13px; }
+.music-form button { padding: 7px 10px; font-size: 13px; }
+
 /* 채팅 */
 .chat {
   position: absolute; left: 10px; bottom: 64px; width: 300px; height: 45vh; max-height: 420px;
@@ -155,4 +176,5 @@ button.chip.on { border-color: var(--accent); color: #fff; }
   .tools { left: 8px; transform: none; justify-content: flex-start; max-width: calc(100vw - 70px); }
   .zoom button { width: 38px; height: 38px; }
   .ref { width: 160px; }
+  .music { left: 8px; right: 8px; width: auto; transform: none; top: 100px; }
 }
