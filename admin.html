@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>퍼즐 관리자</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛠</text></svg>">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/admin.css">
+</head>
+<body>
+<main class="admin">
+  <header class="a-head">
+    <h1>🛠 퍼즐 관리자</h1>
+    <div id="who" class="who" hidden>
+      <img id="who-avatar" alt="">
+      <span id="who-name"></span>
+      <button id="logout">로그아웃</button>
+    </div>
+  </header>
+
+  <section id="v-loading" class="a-center"><div class="spinner"></div></section>
+
+  <section id="v-login" class="a-center" hidden>
+    <div class="panel">
+      <h2>관리자 로그인</h2>
+      <p>등록된 GitHub 계정만 들어올 수 있어요.</p>
+      <button id="login" class="primary">GitHub로 로그인</button>
+    </div>
+  </section>
+
+  <section id="v-denied" class="a-center" hidden>
+    <div class="panel">
+      <h2>권한이 없어요</h2>
+      <p id="denied-text">이 GitHub 계정은 관리자로 등록되어 있지 않아요.</p>
+      <button id="logout2">로그아웃</button>
+    </div>
+  </section>
+
+  <section id="v-main" hidden>
+    <div class="stats" id="stats"></div>
+
+    <div class="a-card">
+      <h2>정리하기</h2>
+      <div class="clean-row">
+        <span>마지막 활동이</span>
+        <select id="idle-days">
+          <option value="1">1일</option>
+          <option value="3">3일</option>
+          <option value="7" selected>7일</option>
+          <option value="14">14일</option>
+          <option value="30">30일</option>
+        </select>
+        <span>이상 지난 방</span>
+        <b id="idle-count">0개</b>
+        <button id="clean-idle" class="danger">정리하기</button>
+      </div>
+      <div class="clean-row">
+        <span>완성된 방</span>
+        <b id="done-count">0개</b>
+        <button id="clean-done" class="danger">정리하기</button>
+      </div>
+      <div class="clean-row">
+        <span>어느 방에서도 안 쓰는 사진</span>
+        <b id="orphan-count">0개</b>
+        <button id="clean-orphan" class="danger">정리하기</button>
+      </div>
+    </div>
+
+    <div class="a-card">
+      <div class="list-head">
+        <h2>방 목록 <small id="room-count"></small></h2>
+        <div class="list-actions">
+          <button id="refresh">새로고침</button>
+          <button id="del-selected" class="danger" disabled>선택 삭제</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><input type="checkbox" id="check-all"></th>
+              <th>초대코드</th><th>방장</th><th>인원</th><th>조각</th><th>진행률</th>
+              <th>채팅</th><th>만든 날</th><th>마지막 활동</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="rooms"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="choice-modal" class="overlay" hidden>
+  <div class="panel">
+    <h2 id="choice-title"></h2>
+    <p id="choice-text"></p>
+    <div class="col" id="choice-buttons"></div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script type="module" src="js/admin.js"></script>
+</body>
+</html>

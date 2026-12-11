@@ -24,6 +24,7 @@ create table if not exists public.rooms (
   completed_at timestamptz
 );
 alter table public.rooms add column if not exists border boolean not null default false;
+alter table public.rooms add column if not exists last_active_at timestamptz not null default now();
 
 create table if not exists public.members (
   room_id   uuid not null references public.rooms(id) on delete cascade,
@@ -157,6 +158,7 @@ begin
   insert into members (room_id, user_id, nickname)
   values (v_room, auth.uid(), left(coalesce(nullif(trim(p_nickname), ''), '손님'), 20))
   on conflict (room_id, user_id) do update set nickname = excluded.nickname;
+  update rooms set last_active_at = now() where id = v_room;
   return v_room;
 end $$;
 
@@ -246,6 +248,7 @@ begin
     update rooms set completed_at = coalesce(completed_at, now()) where id = p_room;
     v_done := true;
   end if;
+  update rooms set last_active_at = now() where id = p_room;
 
   return jsonb_build_object('ok', true, 'gid', p_gid, 'ox', p_ox, 'oy', p_oy, 'locked', v_lock,
                             'merged', to_jsonb(v_ok), 'done', v_done,
@@ -262,7 +265,7 @@ begin
   if jsonb_array_length(p_offsets) <> r.cols * r.rows then raise exception 'BAD_OFFSETS'; end if;
   perform public.place_pieces(p_room, p_offsets);
   update members set score = 0 where room_id = p_room;
-  update rooms set started_at = now(), completed_at = null where id = p_room;
+  update rooms set started_at = now(), completed_at = null, last_active_at = now() where id = p_room;
 end $$;
 
 -- ---------- 방장 전용: 방 삭제 ----------
@@ -295,8 +298,95 @@ begin
   end if;
   insert into messages (room_id, user_id, nickname, body)
   values (p_room, auth.uid(), v_nick, v_body) returning * into m;
+  update rooms set last_active_at = now() where id = p_room;
   return jsonb_build_object('id', m.id, 'user_id', m.user_id, 'nickname', m.nickname,
                             'body', m.body, 'created_at', m.created_at);
+end $$;
+
+-- =====================================================================
+-- 관리자 (GitHub 로그인 + 아래 목록에 있는 GitHub 계정만)
+-- GitHub 고유 ID(숫자)로 확인해요. 아이디 이름을 바꿔도 그대로 유지돼요.
+-- =====================================================================
+create table if not exists public.admins (
+  github_id text primary key,
+  note      text
+);
+alter table public.admins enable row level security;
+revoke all on public.admins from anon, authenticated;
+insert into public.admins (github_id, note) values ('100341600', 'deepdivdiv')
+on conflict (github_id) do nothing;
+
+create or replace function public.is_admin()
+returns boolean language sql stable security definer set search_path = public, auth as $$
+  select exists (
+    select 1 from auth.identities i
+      join public.admins a on a.github_id = i.provider_id
+     where i.user_id = auth.uid() and i.provider = 'github'
+  );
+$$;
+
+-- 전체 방 목록 (오래 안 쓴 방부터)
+create or replace function public.admin_rooms()
+returns table (
+  id uuid, code text, owner_nick text, created_at timestamptz, last_active_at timestamptz,
+  completed_at timestamptz, pieces int, progress int, members int, messages int,
+  image_path text, border boolean)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'NOT_ADMIN'; end if;
+  return query
+  select r.id, r.code,
+         (select m.nickname from members m where m.room_id = r.id and m.user_id = r.owner),
+         r.created_at, r.last_active_at, r.completed_at,
+         r.cols * r.rows,
+         (select case when count(*) <= 1 then 100
+                      else round((count(*) - count(distinct p.group_id)) * 100.0 / (count(*) - 1))::int end
+            from pieces p where p.room_id = r.id),
+         (select count(*)::int from members m where m.room_id = r.id),
+         (select count(*)::int from messages g where g.room_id = r.id),
+         r.image_path, r.border
+    from rooms r
+   order by r.last_active_at asc;
+end $$;
+
+-- 방 여러 개 삭제 → 지운 방들의 사진 경로를 돌려줘요 (브라우저가 사진 파일도 지움)
+create or replace function public.admin_delete_rooms(p_ids uuid[])
+returns text[] language plpgsql security definer set search_path = public as $$
+declare v_paths text[];
+begin
+  if not public.is_admin() then raise exception 'NOT_ADMIN'; end if;
+  with d as (delete from rooms where id = any(p_ids) returning image_path)
+  select coalesce(array_agg(image_path), '{}') into v_paths from d;
+  return v_paths;
+end $$;
+
+-- 어느 방에서도 쓰지 않는 사진 파일 목록
+create or replace function public.admin_orphan_images()
+returns table (name text, bytes bigint, created_at timestamptz)
+language plpgsql stable security definer set search_path = public, storage as $$
+begin
+  if not public.is_admin() then raise exception 'NOT_ADMIN'; end if;
+  return query
+  select o.name, coalesce((o.metadata->>'size')::bigint, 0), o.created_at
+    from storage.objects o
+   where o.bucket_id = 'puzzle-images'
+     and not exists (select 1 from public.rooms r where r.image_path = o.name);
+end $$;
+
+-- 전체 현황
+create or replace function public.admin_stats()
+returns jsonb language plpgsql stable security definer set search_path = public, storage as $$
+begin
+  if not public.is_admin() then raise exception 'NOT_ADMIN'; end if;
+  return jsonb_build_object(
+    'rooms',    (select count(*) from rooms),
+    'pieces',   (select count(*) from pieces),
+    'members',  (select count(*) from members),
+    'messages', (select count(*) from messages),
+    'images',   (select count(*) from storage.objects where bucket_id = 'puzzle-images'),
+    'bytes',    (select coalesce(sum((metadata->>'size')::bigint), 0) from storage.objects where bucket_id = 'puzzle-images'),
+    'db_bytes', pg_database_size(current_database())
+  );
 end $$;
 
 -- 함수는 로그인한 사람(익명 포함)만 실행 가능
@@ -329,3 +419,14 @@ drop policy if exists "puzzle: delete own files" on storage.objects;
 create policy "puzzle: delete own files" on storage.objects
   for delete to authenticated
   using (bucket_id = 'puzzle-images' and owner_id = (select auth.uid()::text));
+
+-- 관리자는 모든 퍼즐 사진을 보고 지울 수 있어요 (안 쓰는 사진 정리용)
+drop policy if exists "puzzle: admin read" on storage.objects;
+create policy "puzzle: admin read" on storage.objects
+  for select to authenticated
+  using (bucket_id = 'puzzle-images' and (select public.is_admin()));
+
+drop policy if exists "puzzle: admin delete" on storage.objects;
+create policy "puzzle: admin delete" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'puzzle-images' and (select public.is_admin()));
